@@ -1,0 +1,19 @@
+services:
+  ws-scrcpy:
+    image: bnhf/ws-scrcpy:latest
+    container_name: ws-scrcpy
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./public:/ws-scrcpy/dist/public
+
+  ws-scrcpy-https:
+    image: nginx:alpine
+    container_name: ws-scrcpy-https
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      - ws-scrcpy
+    volumes:
+      - ./https/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./https/ssl:/etc/nginx/ssl:ro

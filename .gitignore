@@ -1,0 +1,12 @@
+# SSL certificates and private keys (NEVER commit)
+https/ssl/
+*.key
+*.crt
+*.pem
+*.p12
+
+# Backups & OS files
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
