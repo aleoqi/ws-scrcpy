@@ -12,9 +12,13 @@
  * 3. Default Black Screen Streaming: Physical phone display is turned off by default (power saving / privacy),
  *    with a one-click toggle button added to the toolbar to turn the screen on/off anytime.
  * 4. Two-Way Clipboard Synchronization:
- *    - Ctrl+V / Paste: Intercepted in capture phase, reads PC clipboard, sends to phone with immediate paste.
+ *    - Ctrl+V / Paste: Intercepted cleanly, sends PC clipboard to phone with immediate paste (works on HTTPS & HTTP).
  *    - Phone copy: Dispatched via device-clipboard event and written to PC clipboard.
  * 5. Hotkey Deconfliction: Pure Ctrl key press never displays the multi-touch circle.
+ * 6. Native Windows Chinese IME & Voice Input Bridge (微软拼音 / 搜狗 / 微信 / 豆包语音输入法):
+ *    - Maintains an invisible UIA/TSF-compliant focused textarea positioned at the last clicked spot on the phone.
+ *    - Supports IME composition, direct Unicode/SendInput voice dictation, and clipboard-paste voice dictation.
+ *    - Serializes Scrcpy TYPE_SET_CLIPBOARD(paste=true) injection and suppresses self-clipboard echoes.
  */
 (function () {
   'use strict';
@@ -137,6 +141,29 @@
   let scheduled = false;
   let resizeTimer = null;
   let isPhoneScreenOff = false;
+
+  // IME / Voice bridge state (declared early to avoid TDZ before tryInitialSetup)
+  function isTouchOnlyMobile() {
+    const ua = navigator.userAgent || '';
+    const platform = navigator.platform || '';
+    if (/iPhone|iPod|Android|Mobile/i.test(ua)) return true;
+    if ((/Macintosh/i.test(ua) || platform === 'MacIntel') && navigator.maxTouchPoints > 1) return true;
+    return false;
+  }
+
+  let imeBridgeEnabled = !isTouchOnlyMobile();
+  let imeBridgeEl = null;
+  let imeBridgeInitialized = false;
+  let imeIsComposing = false;
+  let imeFlushTimer = null;
+  const imeSwallowedCodes = new Set();
+  const recentImeInjections = []; // { text, ts }
+  const IME_ECHO_WINDOW_MS = 3500;
+  const IME_PASTE_INTERVAL_MS = 120;
+
+  let imePendingText = '';
+  let imeQueueTimer = null;
+  let imeLastSentAt = 0;
 
   function getElements() {
     const buttons = Array.from(document.querySelectorAll('button'));
@@ -522,6 +549,29 @@
       fitBtn.__enhancerBound = true;
     }
 
+    // 7. Patch MoreBox.OnDeviceMessage to suppress clipboard echo caused by IME/voice injection
+    if (typeof moreBox.OnDeviceMessage === 'function' && !moreBox.__imeEchoPatched) {
+      const origOnDeviceMessage = moreBox.OnDeviceMessage.bind(moreBox);
+      moreBox.OnDeviceMessage = function (msg) {
+        try {
+          if (msg && typeof msg.getText === 'function') {
+            const txt = msg.getText();
+            if (isRecentImeInjection(txt)) {
+              console.log('[IME] Suppressed clipboard echo for IME-injected text.');
+              return;
+            }
+          }
+        } catch (e) {}
+        const result = origOnDeviceMessage(msg);
+        // If MoreBox called this.input.select() while drawer is closed, restore focus to IME bridge
+        if (imeBridgeEnabled && !isDrawerManuallyOpen() && isKeyboardCaptureActive()) {
+          setTimeout(() => focusImeBridge(), 20);
+        }
+        return result;
+      };
+      moreBox.__imeEchoPatched = true;
+    }
+
     fitDisplayToViewport();
   }
 
@@ -599,10 +649,27 @@
       kbInput.click();
       console.log('[Enhancer] Keyboard capture auto-enabled by default.');
     }
+    if (kbInput && !kbInput.__imeBound) {
+      kbInput.addEventListener('change', () => {
+        if (kbInput.checked && imeBridgeEnabled) {
+          setTimeout(() => focusImeBridge(), 30);
+        } else if (!kbInput.checked && imeBridgeEl && document.activeElement === imeBridgeEl) {
+          imeBridgeEl.blur();
+        }
+      });
+      kbInput.__imeBound = true;
+    }
 
-    // Feature B: Add Screen Power Toggle button & Quick Reconnect button to toolbar
+    // Feature B: Add Screen Power Toggle, IME Toggle & Quick Reconnect buttons to toolbar
     addScreenPowerToggleButton(toolbar);
+    addImeToggleButton(toolbar);
     addReconnectButton(toolbar);
+
+    // Feature B2: Initialize Chinese/Voice IME bridge on desktop
+    initImeBridge();
+    if (imeBridgeEnabled && isKeyboardCaptureActive()) {
+      setTimeout(() => focusImeBridge(), 200);
+    }
 
     // Feature C: Default turn physical screen off (black screen streaming)
     setTimeout(() => {
@@ -814,6 +881,13 @@
     if (lastHiddenAt > 0 && Date.now() - lastHiddenAt >= 1500) {
       setTimeout(() => checkStreamHealthOnResume('window-focus'), 150);
     }
+    // Restore IME bridge focus when returning to browser window (e.g. after Doubao voice bar / Alt+Tab)
+    if (imeBridgeEnabled && isKeyboardCaptureActive() && !isDrawerManuallyOpen()) {
+      const active = document.activeElement;
+      if (!active || active === document.body || active === document.documentElement) {
+        setTimeout(() => focusImeBridge(), 50);
+      }
+    }
   });
 
   window.addEventListener('online', () => {
@@ -835,21 +909,51 @@
   window.addEventListener('mousedown', onDeadStreamTap, { capture: true, passive: true });
 
   // ==========================================
-  // 3. Two-Way Clipboard Synchronization Logic
+  // 3. Native Windows Chinese IME & Voice Input Bridge + Two-Way Clipboard Sync
   // ==========================================
-  function sendTextToPhone(text, pasteImmediately = true) {
+  function isKeyboardCaptureActive() {
+    const { kbInput } = getElements();
+    return kbInput ? !!kbInput.checked : true;
+  }
+
+  function recordImeInjection(text) {
+    const now = Date.now();
+    recentImeInjections.push({ text, ts: now });
+    while (recentImeInjections.length > 16 || (recentImeInjections.length && now - recentImeInjections[0].ts > IME_ECHO_WINDOW_MS)) {
+      recentImeInjections.shift();
+    }
+  }
+
+  function isRecentImeInjection(text) {
     if (!text) return false;
-    console.log(`[Clipboard] Sending to phone (${text.length} chars, paste=${pasteImmediately})`);
+    const now = Date.now();
+    for (let i = recentImeInjections.length - 1; i >= 0; i--) {
+      const item = recentImeInjections[i];
+      if (now - item.ts > IME_ECHO_WINDOW_MS) break;
+      if (item.text === text) return true;
+    }
+    return false;
+  }
+
+  function sendTextToPhone(text, pasteImmediately = true, options = {}) {
+    if (!text) return false;
+    const { silent = false, isIme = false } = options;
+    if (isIme) {
+      recordImeInjection(text);
+    }
+    console.log(`[${isIme ? 'IME' : 'Clipboard'}] Sending to phone (${text.length} chars, paste=${pasteImmediately})`);
 
     // Primary: Native CommandControlMessage via scrcpyClient
     if (window.scrcpyClient && window.CommandControlMessage) {
       try {
         const cmd = window.CommandControlMessage.createSetClipboardCommand(text, pasteImmediately);
         window.scrcpyClient.sendMessage(cmd);
-        if (window.scrcpyMoreBox && window.scrcpyMoreBox.input) {
+        if (!isIme && window.scrcpyMoreBox && window.scrcpyMoreBox.input) {
           window.scrcpyMoreBox.input.value = text;
         }
-        showToast('📋 已将电脑剪贴板发送至手机' + (pasteImmediately ? '并粘贴' : ''));
+        if (!silent) {
+          showToast('📋 已将电脑剪贴板发送至手机' + (pasteImmediately ? '并粘贴' : ''));
+        }
         return true;
       } catch (err) {
         console.error('[Clipboard] Failed to send via CommandControlMessage:', err);
@@ -865,7 +969,9 @@
       );
       if (setClipBtn) {
         setClipBtn.click();
-        showToast('📋 已同步到手机剪贴板');
+        if (!silent) {
+          showToast('📋 已同步到手机剪贴板');
+        }
         return true;
       }
     }
@@ -873,7 +979,300 @@
     return false;
   }
 
-  // Intercept Ctrl+V / Cmd+V in capture phase
+  function drainImeQueue() {
+    imeQueueTimer = null;
+    if (!imePendingText) return;
+    const now = Date.now();
+    const waitMs = IME_PASTE_INTERVAL_MS - (now - imeLastSentAt);
+    if (waitMs > 0) {
+      imeQueueTimer = setTimeout(drainImeQueue, waitMs);
+      return;
+    }
+    const chunk = imePendingText;
+    imePendingText = '';
+    imeLastSentAt = Date.now();
+    sendTextToPhone(chunk, true, { silent: true, isIme: true });
+  }
+
+  function enqueueImeText(text) {
+    if (!text) return;
+    imePendingText += text;
+    if (!imeQueueTimer) {
+      drainImeQueue();
+    }
+  }
+
+  function flushImeBuffer() {
+    if (imeFlushTimer) {
+      clearTimeout(imeFlushTimer);
+      imeFlushTimer = null;
+    }
+    if (!imeBridgeEl) return;
+    const text = imeBridgeEl.value;
+    if (!text) return;
+    imeBridgeEl.value = '';
+    enqueueImeText(text);
+  }
+
+  function scheduleImeFlush(delayMs) {
+    if (imeFlushTimer) clearTimeout(imeFlushTimer);
+    imeFlushTimer = setTimeout(flushImeBuffer, delayMs);
+  }
+
+  function positionImeBridge(clientX, clientY) {
+    if (!imeBridgeEl) return;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    let x = clientX;
+    let y = clientY;
+    if (typeof x !== 'number' || typeof y !== 'number') {
+      const video = document.querySelector('.device-view .video');
+      if (video) {
+        const rect = video.getBoundingClientRect();
+        x = rect.left + Math.max(20, rect.width * 0.25);
+        y = rect.top + Math.max(40, rect.height * 0.85);
+      } else {
+        x = Math.floor(vw * 0.35);
+        y = Math.floor(vh * 0.82);
+      }
+    }
+    const clampedX = Math.max(8, Math.min(vw - 140, Math.round(x)));
+    const clampedY = Math.max(8, Math.min(vh - 40, Math.round(y)));
+    imeBridgeEl.style.left = clampedX + 'px';
+    imeBridgeEl.style.top = clampedY + 'px';
+  }
+
+  function focusImeBridge(clientX, clientY) {
+    if (!imeBridgeEnabled || !isKeyboardCaptureActive() || isDrawerManuallyOpen()) return;
+    const el = ensureImeBridge();
+    if (!el) return;
+    if (typeof clientX === 'number' && typeof clientY === 'number') {
+      positionImeBridge(clientX, clientY);
+    }
+    if (document.activeElement !== el) {
+      try {
+        el.focus({ preventScroll: true });
+      } catch (e) {
+        el.focus();
+      }
+    }
+  }
+
+  function ensureImeBridge() {
+    if (imeBridgeEl && document.body && document.body.contains(imeBridgeEl)) {
+      return imeBridgeEl;
+    }
+    if (!document.body) return null;
+
+    let el = document.getElementById('scrcpy-ime-bridge');
+    if (!el) {
+      el = document.createElement('textarea');
+      el.id = 'scrcpy-ime-bridge';
+      el.setAttribute('aria-label', 'Windows Chinese IME and Voice Input Bridge');
+      el.setAttribute('autocomplete', 'off');
+      el.setAttribute('autocorrect', 'off');
+      el.setAttribute('autocapitalize', 'off');
+      el.setAttribute('spellcheck', 'false');
+      el.tabIndex = 0;
+      // Visible to Windows TSF/UIA/IME candidate positioning & Doubao voice input,
+      // yet completely invisible & non-blocking to the user's screen clicks.
+      el.style.cssText =
+        'position: fixed; left: 200px; top: 80vh; width: 120px; height: 28px; ' +
+        'opacity: 0.001; pointer-events: none; z-index: 1; ' +
+        'background: transparent; border: none; outline: none; padding: 0; margin: 0; ' +
+        'color: transparent; caret-color: transparent; resize: none; overflow: hidden; ' +
+        'font-size: 16px; line-height: 24px;';
+      document.body.appendChild(el);
+    }
+
+    if (!el.__imeHandlersBound) {
+      el.addEventListener('compositionstart', () => {
+        imeIsComposing = true;
+        if (imeFlushTimer) {
+          clearTimeout(imeFlushTimer);
+          imeFlushTimer = null;
+        }
+      });
+
+      el.addEventListener('compositionupdate', () => {
+        imeIsComposing = true;
+      });
+
+      el.addEventListener('compositionend', () => {
+        imeIsComposing = false;
+        // Flush on next macrotask once textarea.value has finalized committed text
+        scheduleImeFlush(0);
+      });
+
+      el.addEventListener('input', (e) => {
+        if (!imeBridgeEnabled || !isKeyboardCaptureActive()) {
+          el.value = '';
+          return;
+        }
+        if (imeIsComposing || (e && e.isComposing)) {
+          return;
+        }
+        if (el.value) {
+          // 45ms micro-batching coalesces rapid SendInput(KEYEVENTF_UNICODE) bursts from voice IMEs (e.g. Doubao)
+          scheduleImeFlush(45);
+        }
+      });
+
+      el.addEventListener('keydown', (e) => {
+        if (!imeBridgeEnabled || !isKeyboardCaptureActive()) return;
+
+        const isModifierCombo = e.ctrlKey || e.metaKey || e.altKey;
+        const isImeKey = imeIsComposing || e.isComposing || e.keyCode === 229 || e.key === 'Process';
+        const isUnicodeSynthetic =
+          !e.code ||
+          e.key === 'Unidentified' ||
+          (typeof e.key === 'string' && e.key.length === 1 && e.key.charCodeAt(0) > 127);
+
+        // 1. IME composition keys & direct Unicode/Chinese punctuation keys:
+        //    Stop bubbling so KeyInputHandler does NOT send English keycodes or preventDefault(),
+        //    letting Windows IME / Doubao voice input commit cleanly into this textarea.
+        if (!isModifierCombo && (isImeKey || isUnicodeSynthetic)) {
+          e.stopPropagation();
+          if (e.code) imeSwallowedCodes.add(e.code);
+          return;
+        }
+
+        // 2. If there is buffered non-composing text waiting to flush:
+        if (el.value.length > 0) {
+          // Keep printable ASCII chars in chronological order inside the burst
+          if (!isModifierCombo && typeof e.key === 'string' && e.key.length === 1) {
+            e.stopPropagation();
+            if (e.code) imeSwallowedCodes.add(e.code);
+            return;
+          }
+          // Flush pending text immediately before forwarding Enter/Backspace/etc. to Android
+          flushImeBuffer();
+        }
+
+        // 3. Pure ASCII English mode, Enter, Backspace, arrows, and Ctrl shortcuts:
+        //    Do NOT stopPropagation() -> bubbles to KeyInputHandler at 0ms native latency!
+      });
+
+      el.addEventListener('keyup', (e) => {
+        if (e.code && imeSwallowedCodes.has(e.code)) {
+          imeSwallowedCodes.delete(e.code);
+          e.stopPropagation();
+          return;
+        }
+        if (imeIsComposing || e.isComposing || e.keyCode === 229 || e.key === 'Process') {
+          e.stopPropagation();
+        }
+      });
+
+      // Native paste directly into IME bridge (supports Ctrl+V & Doubao clipboard-paste on BOTH HTTP & HTTPS!)
+      el.addEventListener('paste', (e) => {
+        if (!imeBridgeEnabled || !isKeyboardCaptureActive()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+        el.value = '';
+        if (text) {
+          sendTextToPhone(text, true, { silent: false, isIme: false });
+        }
+      });
+
+      el.addEventListener('blur', () => {
+        if (imeIsComposing) {
+          imeIsComposing = false;
+        }
+        if (el.value) {
+          flushImeBuffer();
+        }
+        imeSwallowedCodes.clear();
+      });
+
+      el.__imeHandlersBound = true;
+    }
+
+    imeBridgeEl = el;
+    positionImeBridge();
+    return el;
+  }
+
+  function updateImeToggleButtonUI() {
+    const btn = document.getElementById('scrcpy-ime-toggle');
+    if (!btn) return;
+    if (imeBridgeEnabled) {
+      btn.innerText = '中';
+      btn.title = '中文/语音输入直通: 已开启（支持 Windows 输入法与豆包语音直接输入，点击关闭）';
+      btn.style.opacity = '1';
+      btn.style.boxShadow = 'inset 0 0 4px rgba(59, 130, 246, 0.75)';
+      btn.style.color = '#60a5fa';
+    } else {
+      btn.innerText = 'EN';
+      btn.title = '中文/语音输入直通: 已关闭（纯英文原始键码模式，点击开启）';
+      btn.style.opacity = '0.65';
+      btn.style.boxShadow = 'none';
+      btn.style.color = '';
+    }
+  }
+
+  function addImeToggleButton(toolbar) {
+    if (document.getElementById('scrcpy-ime-toggle')) return;
+
+    const btn = document.createElement('div');
+    btn.id = 'scrcpy-ime-toggle';
+    btn.className = 'control-button';
+    btn.style.cssText =
+      'display: flex; align-items: center; justify-content: center; ' +
+      'font-size: 13px; font-weight: 700; cursor: pointer; user-select: none; transition: all 0.2s;';
+
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      imeBridgeEnabled = !imeBridgeEnabled;
+      updateImeToggleButtonUI();
+      if (imeBridgeEnabled) {
+        initImeBridge();
+        focusImeBridge();
+        showToast('🀄 中文/语音输入直通已开启（支持 Windows 输入法与豆包语音）');
+      } else {
+        if (imeBridgeEl && document.activeElement === imeBridgeEl) {
+          imeBridgeEl.blur();
+        }
+        showToast('🔤 已切换为纯原始键码模式');
+      }
+    });
+
+    toolbar.appendChild(btn);
+    updateImeToggleButtonUI();
+  }
+
+  function initImeBridge() {
+    ensureImeBridge();
+    if (imeBridgeInitialized) return;
+    imeBridgeInitialized = true;
+
+    // Track clicks on the phone video canvas so Windows IME candidate box follows the tapped phone input box
+    document.addEventListener(
+      'mouseup',
+      (e) => {
+        if (!imeBridgeEnabled || !isKeyboardCaptureActive() || isDrawerManuallyOpen()) return;
+        const target = e.target;
+        if (!target || typeof target.closest !== 'function') return;
+        if (!target.closest('.device-view .video')) return;
+        const cx = e.clientX;
+        const cy = e.clientY;
+        setTimeout(() => focusImeBridge(cx, cy), 0);
+      },
+      true
+    );
+
+    console.log(`[IME] Chinese/Voice IME bridge initialized (enabled=${imeBridgeEnabled}).`);
+  }
+
+  function isRealFormInputFocused() {
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) return false;
+    if (active.id === 'scrcpy-ime-bridge') return false;
+    return active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable;
+  }
+
+  // Intercept Ctrl+V / Cmd+V & Ctrl+C / Cmd+C in capture phase
   window.addEventListener(
     'keydown',
     async (e) => {
@@ -886,12 +1285,18 @@
         (e.code === 'KeyC' || e.key === 'c' || e.key === 'C');
 
       const active = document.activeElement;
-      const isInputFocused =
-        active &&
-        (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA') &&
-        active !== document.body;
+      const isImeBridgeFocused = !!(active && active.id === 'scrcpy-ime-bridge');
+      const isFormInput = isRealFormInputFocused();
 
-      if (isPasteShortcut && !isInputFocused) {
+      if (isPasteShortcut && !isFormInput) {
+        // When IME bridge textarea is focused, stop KeyInputHandler from eating Ctrl+V,
+        // but do NOT preventDefault() so the browser fires the native 'paste' event (works on HTTP & HTTPS!).
+        if (isImeBridgeFocused) {
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          return;
+        }
+
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
@@ -917,7 +1322,7 @@
         return;
       }
 
-      if (isCopyShortcut && !isInputFocused) {
+      if (isCopyShortcut && !isFormInput) {
         if (window.scrcpyClient && window.CommandControlMessage) {
           try {
             const cmd = new window.CommandControlMessage(8); // TYPE_GET_CLIPBOARD = 8
@@ -931,12 +1336,16 @@
     true
   );
 
-  // Native paste event
+  // Native paste event (fallback when focus is on body rather than IME bridge)
   window.addEventListener(
     'paste',
     (e) => {
       const active = document.activeElement;
-      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA') && active !== document.body) {
+      if (active && active.id === 'scrcpy-ime-bridge') {
+        // Handled directly by #scrcpy-ime-bridge paste listener
+        return;
+      }
+      if (isRealFormInputFocused()) {
         return;
       }
 
@@ -950,10 +1359,11 @@
     true
   );
 
-  // Sync phone clipboard to PC
+  // Sync phone clipboard to PC (suppressing echoes from our own IME/voice injections)
   window.addEventListener('device-clipboard', async (e) => {
     const text = e.detail;
     if (!text) return;
+    if (isRecentImeInjection(text)) return;
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);

@@ -1,6 +1,6 @@
-# ws-scrcpy Enhanced (Apple 2× HiDPI · 60 FPS · Network-Aware Bitrate · iOS Auto-Reconnect)
+# ws-scrcpy Enhanced (Apple 2× HiDPI · 60 FPS · Network-Aware Bitrate · iOS Auto-Reconnect · Native Chinese/Voice IME)
 
-基于 `bnhf/ws-scrcpy` 的深度增强部署版，面向手机远程投屏、iPhone / iPad Safari 移动端操控及日常低延迟高清晰度使用场景进行了全栈前端改造与 HTTPS 双栈反代封装。
+基于 `bnhf/ws-scrcpy` 的深度增强部署版，面向手机远程投屏、Windows 桌面原生中文/语音输入、iPhone / iPad Safari 移动端操控及日常低延迟高清晰度使用场景进行了全栈前端改造与 HTTPS 双栈反代封装。
 
 ## 核心增强特性
 
@@ -24,7 +24,12 @@
    - 自动勾选键盘捕获（`capture_keyboard`）。
 6. **HTTPS 双向剪贴板同步 & Ctrl 热键解冲突**
    - `bundle.js` 已打补丁消除单独按 `Ctrl` 时触发的多指圆形控制杆，并暴露全局客户端/剪贴板钩子；
-   - 在 HTTPS（`8443` 端口）安全上下文下支持 `Ctrl+V / Cmd+V` 直粘手机与手机复制自动回写电脑剪贴板。
+   - 支持 `Ctrl+V / Cmd+V` 直粘手机（桌面端经由 IME 桥原生 `paste` 事件，HTTP `8000` 与 HTTPS `8443` 均可用）与手机复制自动回写电脑剪贴板。
+7. **Windows 中文输入法与语音输入法原生直通（微软拼音 / 搜狗 / 微信 / 豆包语音）**
+   - 维护符合 Windows TSF/UIA 规范的隐形焦点输入桥（`#scrcpy-ime-bridge`），点击手机输入框时自动跟随定位，使系统中文候选框直接弹出在点击位置附近；
+   - 全链路兼容 IME 组合上屏（`compositionend`）、语音输入法 `SendInput(KEYEVENTF_UNICODE)` 逐字注入（`45ms` 自动微批合并整句上屏）及剪贴板粘贴上屏，同时保留英文、退格、回车、方向键与 `Ctrl+A/C/X/Z` 零延迟原始键码直通；
+   - 内置 `120ms` 串行粘贴合并队列防止高速连打竞态重字，并自动静默拦截 IME 注入引发的剪贴板回声（不抢焦点、不刷提示、不覆盖电脑剪贴板）；
+   - 右侧工具栏提供 **`中`/`EN`** 快捷切换按钮（桌面端默认开启，iPhone/iPad 等纯触屏移动端默认关闭避免误弹软键盘）。
 
 ## 目录结构
 
@@ -32,7 +37,7 @@
 .
 ├── docker-compose.yml        # ws-scrcpy (HTTP 8000) + Nginx (HTTPS 8443) 双容器编排
 ├── public/                   # 挂载至容器 /ws-scrcpy/dist/public 的增强前端静态资源
-│   ├── autofit.js            # 核心增强脚本（HiDPI / 60fps / 码率自适应 / 自动重连 / 熄屏 / 剪贴板）
+│   ├── autofit.js            # 核心增强脚本（HiDPI / 60fps / 码率自适应 / 自动重连 / 熄屏 / 剪贴板 / 中文与语音 IME 直通）
 │   ├── index.html            # 注入 autofit.js（带版本号防缓存）
 │   ├── bundle.js             # 已打补丁的 ws-scrcpy 前端包
 │   ├── main.css              # 样式表
