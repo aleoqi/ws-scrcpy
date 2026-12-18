@@ -129,6 +129,7 @@ flowchart LR
 
 ```text
 .
+├── AGENTS.md                             # AI Agent 自动化部署与排错标准手册（一键接管）
 ├── docs/
 │   └── images/
 │       ├── hero-banner.jpg               # 项目主视觉演示图
@@ -144,6 +145,7 @@ flowchart LR
 ├── https/
 │   └── nginx.conf                        # HTTPS 8443 + WebSocket 反代配置（ssl/ 证书与私钥已 .gitignore）
 └── scripts/
+    ├── deploy.sh                         # 零交互幂等一键部署脚本（自动检 ADB / 签 SAN 证书 / 启动并验收）
     └── sync-from-live.sh                 # 从宿主机运行目录一键同步最新改动的辅助脚本
 ```
 
@@ -151,30 +153,40 @@ flowchart LR
 
 ## 快速部署 · Quick Start
 
-### 1. 克隆仓库并准备 HTTPS 证书（推荐）
-现代浏览器的剪贴板 API 需要 HTTPS 安全上下文，生成一次自签名证书即可（如仅需普通 HTTP 可跳过此步）：
+### 🤖 方式一：交给 AI Agent 一句话自动部署（最推荐）
+本仓库内置 [`AGENTS.md`](AGENTS.md) 标准运行手册与零交互幂等脚本 [`scripts/deploy.sh`](scripts/deploy.sh)。如果你正在使用 **Antigravity / Claude Code / Cursor / Codex / OpenClaw** 等 AI Agent，只需直接复制下面这句话发给它：
 
-```bash
-git clone https://github.com/aleoqi/ws-scrcpy.git
-cd ws-scrcpy
-
-mkdir -p https/ssl
-openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
-  -keyout https/ssl/server.key \
-  -out https/ssl/server.crt \
-  -subj "/CN=ws-scrcpy.local"
+```text
+请克隆 https://github.com/aleoqi/ws-scrcpy 并按照仓库里的 AGENTS.md 执行 scripts/deploy.sh 部署到当前主机，完成后校验 ADB 设备与 HTTP/HTTPS 状态并把可访问链接发给我。
 ```
 
-### 2. 启动容器
-确保宿主机已连接 Android 设备并开启 USB 调试（MIUI / HyperOS 需同时开启「USB 调试（安全设置）」）：
-
+### ⚡ 方式二：命令行一行脚本自动部署（Linux / Armbian / NAS / 树莓派）
 ```bash
-docker compose up -d
+git clone https://github.com/aleoqi/ws-scrcpy.git && cd ws-scrcpy && bash scripts/deploy.sh
 ```
+`scripts/deploy.sh` 会自动完成全部工作（支持幂等重跑）：
+- 自动检测宿主机 `adb` 状态并列出在线 Android 设备（不重启已有 ADB 串流）；
+- 自动识别宿主机 **局域网 IP + Tailscale IP**，一键签发包含完整 SAN 的自签名 HTTPS 证书（已存在则跳过，加 `--regen-cert` 可重签）；
+- 自动兼容 `docker compose` v2 / `docker-compose` v1 启动双容器；
+- 自动探活 `HTTP :8000`、`HTTPS :8443` 及 `autofit.js` 注入状态，并直接输出本机 / 局域网 / Tailscale 可用访问地址（仅巡检可运行 `bash scripts/deploy.sh --check-only`）。
 
-### 3. 浏览器打开使用
-- **HTTPS 完整功能入口（推荐，完整支持双向剪贴板同步）**：`https://<宿主机IP>:8443/`
-- **HTTP 入口**：`http://<宿主机IP>:8000/`
+### 🛠️ 方式三：手动分步部署
+1. **准备 HTTPS 证书**（仅需一次，用于浏览器剪贴板安全上下文）：
+   ```bash
+   mkdir -p https/ssl
+   openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+     -keyout https/ssl/server.key \
+     -out https/ssl/server.crt \
+     -subj "/CN=ws-scrcpy.local" \
+     -addext "subjectAltName=DNS:localhost,DNS:ws-scrcpy.local,IP:127.0.0.1"
+   ```
+2. **启动容器**（确保宿主机已运行 `adb start-server` 且手机已开启 USB 调试；MIUI / HyperOS 需同时开启「USB 调试（安全设置）」）：
+   ```bash
+   docker compose up -d
+   ```
+3. **浏览器打开使用**：
+   - **HTTPS 完整功能入口（推荐，完整支持双向剪贴板同步）**：`https://<宿主机IP>:8443/`
+   - **HTTP 入口**：`http://<宿主机IP>:8000/`
 
 > [!TIP]
 > **🌐 配合 Tailscale 实现随时随地远程控机（强烈推荐）**
